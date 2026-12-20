@@ -39,7 +39,7 @@ async function mutateCatalog(fn) {
   await db.runTransaction(async tx => {
     const snap = await tx.get(CATALOG());
     const d = snap.exists ? snap.data() : {};
-    const data = JSON.parse(JSON.stringify({ products: d.products || S.products, printProducts: d.printProducts || S.printProducts, settings: Object.assign({}, S.settings, d.settings || {}) }));
+    const data = JSON.parse(JSON.stringify({ products: d.products || S.products, printProducts: d.printProducts || S.printProducts, settings: Object.assign({}, S.settings, d.settings || {}), brands: d.brands || S.brands || [] }));
     fn(data);
     tx.set(CATALOG(), { ...data, updatedAt: sv(), updatedBy: S.user?.email || 'admin' }, { merge: true });
   });
@@ -48,55 +48,87 @@ async function safely(label, fn) {
   try { await fn(); } catch (e) { console.error('[' + label + ']', e); toast((e.code === 'permission-denied' ? 'Permission denied — publish the new Firestore rules' : e.message || 'Something went wrong'), 'err'); }
 }
 
-/* ---------------- order + job status ---------------- */
-async function confirmOrder(id) {
-  await safely('confirm', async () => {
-    await db.runTransaction(async tx => {
-      const cat = await tx.get(CATALOG()), oref = col('orders').doc(id), od = await tx.get(oref);
-      if (!od.exists || od.data().status !== 'pending') throw new Error('This order is no longer pending');
-      const prods = JSON.parse(JSON.stringify((cat.exists && cat.data().products) || S.products));
-      const need = {};
-      (od.data().items || []).forEach(l => { need[l.productId] = (need[l.productId] || 0) + num(l.qty); });
-      for (const [pid, q] of Object.entries(need)) { const p = prods.find(x => x.id === pid); if (!p || num(p.stock) < q) throw new Error(`Not enough stock for ${p ? p.name : 'a removed product'} (need ${q}, have ${p ? num(p.stock) : 0})`); }
-      (od.data().items || []).forEach(l => { const p = prods.find(x => x.id === l.productId); p.stock = num(p.stock) - l.qty; });
-      tx.set(CATALOG(), { products: prods, updatedAt: sv() }, { merge: true });
-      tx.update(oref, { status: 'sold', soldAt: Date.now() });
-      tx.set(col('status').doc(id), { order: 'sold', updatedAt: Date.now() }, { merge: true });
-    });
-    toast(`${id} confirmed · stock deducted`);
-  });
+/* ---------------- order + job status ----------------
+   The order / job document is the source of truth and is written first.
+   The public /status doc (what guests track by reference) is written separately afterwards,
+   so a missing or refused status doc can never block the studio from moving an order on. */
+async function writeStatus(id, patch) {
+  try { await col('status').doc(id).set({ ...patch, updatedAt: Date.now() }, { merge: true }); return true; }
+  catch (e) { console.warn('[status doc]', id, e.code || e); toast(`Saved, but customers tracking ${id} by reference won't see it yet — publish the new Firestore rules`, 'err'); return false; }
 }
+const logEntry = (s) => firebase.firestore.FieldValue.arrayUnion({ s, at: Date.now(), by: S.user?.email || 'admin' });
+const stockLines = o => (o.items || []).filter(l => l.productId);
+/* take stock for an order and move it to `target` (Confirmed, Packing, …) */
+async function confirmOrder(id, target = 'sold') {
+  const run = force => db.runTransaction(async tx => {
+    const cat = await tx.get(CATALOG()), oref = col('orders').doc(id), od = await tx.get(oref);
+    if (!od.exists) throw new Error('This order was deleted');
+    const o = od.data();
+    if ((o.status || 'pending') !== 'pending') throw Object.assign(new Error('This order was already confirmed'), { code: 'moved' });
+    const prods = JSON.parse(JSON.stringify((cat.exists && cat.data().products) || S.products));
+    const need = {};
+    stockLines(o).forEach(l => { need[l.productId] = (need[l.productId] || 0) + num(l.qty); });
+    const short = Object.entries(need).map(([pid, q]) => { const p = prods.find(x => x.id === pid); return { pid, q, have: p ? num(p.stock) : 0, name: p ? p.name : (o.items.find(l => l.productId === pid) || {}).name || 'a removed product', gone: !p }; }).filter(x => x.have < x.q);
+    if (short.length && !force) throw Object.assign(new Error('short'), { code: 'short', short });
+    const taken = {};   // what was really taken, so cancelling gives back exactly that
+    Object.entries(need).forEach(([pid, q]) => { const p = prods.find(x => x.id === pid); if (p) { taken[pid] = Math.min(q, Math.max(0, num(p.stock))); p.stock = num(p.stock) - taken[pid]; } });
+    tx.set(CATALOG(), { products: prods, updatedAt: sv() }, { merge: true });
+    tx.update(oref, { status: target, soldAt: Date.now(), updatedAt: Date.now(), statusLog: logEntry(target), stockTaken: taken, ...(short.length ? { stockShort: short.map(x => `${x.name}: needed ${x.q}, had ${x.have}`) } : {}) });
+  });
+  let ok = false;
+  try { await run(false); ok = true; }
+  catch (e) {
+    if (e.code === 'short') {
+      const list = e.short.map(x => `<li><b>${esc(x.name)}</b> — needs ${x.q}, stock shows ${x.have}</li>`).join('');
+      if (await confirmBox('Stock count is lower than this order', `<ul style="margin:0 0 10px;padding-left:18px">${list}</ul>If you have the pieces (the stock number may be out of date), confirm anyway. Stock goes down to 0 for these items — fix it later in Stock.`, 'Confirm anyway')) {
+        try { await run(true); ok = true; } catch (e2) { console.error('[confirm]', e2); toast(e2.code === 'permission-denied' ? 'Permission denied — publish the new Firestore rules' : e2.message, 'err'); }
+      }
+    } else { console.error('[confirm]', e); toast(e.code === 'permission-denied' ? 'Permission denied — publish the new Firestore rules' : e.message, 'err'); }
+  }
+  if (!ok) return false;
+  await writeStatus(id, { order: target });
+  toast(`${id} → ${statusLabel('order', target)} · stock deducted`);
+  return true;
+}
+/* move a shop order to any step. Taking/returning stock happens automatically:
+   leaving "Received" takes stock, going back to "Received" or cancelling puts it back. */
 async function setOrderStatus(id, status) {
   const o = AD.orders.find(x => x.id === id); if (!o) return;
-  const restock = status === 'cancelled' && ['sold', 'dispatched'].includes(o.status);
-  if (status === 'cancelled' && !(await confirmBox('Cancel order?', `${id} will be marked as cancelled${restock ? ' and its pieces returned to stock' : ''}. The customer sees this under My orders.`, 'Cancel order', true))) return;
+  const cur = o.status || 'pending';
+  if (status === cur) return;
+  if (cur === 'pending' && ORDER_STOCKED.includes(status)) return confirmOrder(id, status);
+  const giveBack = ORDER_STOCKED.includes(cur) && (status === 'cancelled' || status === 'pending');
+  if (status === 'cancelled' && !(await confirmBox('Cancel order?', `${id} will be marked as cancelled${giveBack ? ' and its pieces returned to stock' : ''}. The customer sees this under My orders.`, 'Cancel order', true))) return rerender();
+  if (status === 'pending' && giveBack && !(await confirmBox('Move back to Received?', `${id}'s pieces go back into stock. Confirm it again later to take them.`, 'Move back'))) return rerender();
+  if (cur === 'cancelled' && status !== 'pending' && !(await confirmBox('Re-open a cancelled order?', `${id} goes back to <b>${statusLabel('order', status, o.fulfilment)}</b>. Stock is not taken again — move it to Received and confirm if you need that.`, 'Re-open'))) return rerender();
+  let ok = false;
   await safely('order status', async () => {
-    if (restock) {
+    const patch = { status, updatedAt: Date.now(), statusLog: logEntry(status), ...(status === 'delivered' ? { deliveredAt: Date.now() } : {}), ...(status === 'packing' ? { packedAt: Date.now() } : {}), ...(status === 'dispatched' ? { dispatchedAt: Date.now() } : {}) };
+    if (giveBack) {
       await db.runTransaction(async tx => {
         const cat = await tx.get(CATALOG());
         const prods = JSON.parse(JSON.stringify((cat.exists && cat.data().products) || S.products));
-        (o.items || []).forEach(l => { const p = prods.find(x => x.id === l.productId); if (p) p.stock = num(p.stock) + l.qty; });
+        const back = o.stockTaken || stockLines(o).reduce((m, l) => (m[l.productId] = (m[l.productId] || 0) + num(l.qty), m), {});
+        Object.entries(back).forEach(([pid, q]) => { const p = prods.find(x => x.id === pid); if (p) p.stock = num(p.stock) + num(q); });
         tx.set(CATALOG(), { products: prods, updatedAt: sv() }, { merge: true });
-        tx.update(col('orders').doc(id), { status, updatedAt: Date.now() });
-        tx.set(col('status').doc(id), { order: status, updatedAt: Date.now() }, { merge: true });
+        tx.update(col('orders').doc(id), { ...patch, stockTaken: firebase.firestore.FieldValue.delete(), stockShort: firebase.firestore.FieldValue.delete() });
       });
-    } else {
-      const b = db.batch();
-      b.update(col('orders').doc(id), { status, updatedAt: Date.now(), ...(status === 'delivered' ? { deliveredAt: Date.now() } : {}) });
-      b.set(col('status').doc(id), { order: status, updatedAt: Date.now() }, { merge: true });
-      await b.commit();
-    }
-    toast(`${id} → ${statusLabel('order', status)}`);
+    } else await col('orders').doc(id).update(patch);
+    ok = true;
   });
+  if (!ok) return rerender();
+  await writeStatus(id, { order: status });
+  toast(`${id} → ${statusLabel('order', status, o.fulfilment)}${giveBack ? ' · stock returned' : ''}`);
 }
 async function setJobStatus(id, status) {
+  let ok = false;
   await safely('job status', async () => {
-    const b = db.batch();
-    b.update(col('printRequests').doc(id), { status, updatedAt: Date.now() });
-    b.set(col('status').doc(id), { print: status, updatedAt: Date.now() }, { merge: true });
-    await b.commit();
-    toast(`${id} → ${statusLabel('print', status)}`);
+    await col('printRequests').doc(id).update({ status, updatedAt: Date.now(), statusLog: logEntry(status) });
+    ok = true;
   });
+  if (!ok) return rerender();
+  await writeStatus(id, { print: status });
+  toast(`${id} → ${statusLabel('print', status)}`);
 }
 
 /* ---------------- files ---------------- */
@@ -169,11 +201,9 @@ async function deleteRecord(kind, id) {
   await safely('delete record', async () => {
     Busy.show('Deleting…');
     if (related.length) await deleteFiles(related, true);
-    const b = db.batch();
-    b.delete(col(kind === 'order' ? 'orders' : 'printRequests').doc(id));
-    if (other) b.set(col('status').doc(id), { [kind === 'order' ? 'order' : 'print']: null, updatedAt: Date.now() }, { merge: true });
-    else b.delete(col('status').doc(id));
-    await b.commit();
+    await col(kind === 'order' ? 'orders' : 'printRequests').doc(id).delete();
+    if (other) await writeStatus(id, { [kind === 'order' ? 'order' : 'print']: null });
+    else await col('status').doc(id).delete().catch(e => console.warn('[status delete]', e.code));
     Busy.hide(); toast(`${id} deleted`);
   });
   Busy.hide();
@@ -183,7 +213,7 @@ async function deleteRecord(kind, id) {
 const TABS = [
   ['overview', 'Overview', 'chart'], ['orders', 'Shop orders', 'bag'], ['jobs', 'Print jobs', 'printer'],
   ['invoices', 'Invoices', 'receipt'], ['clients', 'Clients', 'user'],
-  ['files', 'Client files', 'folder'], ['stock', 'Stock', 'box'], ['prices', 'Price list', 'tag'], ['settings', 'Settings', 'settings']
+  ['files', 'Client files', 'folder'], ['stock', 'Stock', 'box'], ['brands', 'Brands', 'star'], ['prices', 'Price list', 'tag'], ['settings', 'Settings', 'settings']
 ];
 function badges() {
   return {
@@ -210,7 +240,7 @@ ROUTES.admin = {
     startAdmin(); if (typeof startInvoices === 'function') startInvoices();
     const tab = TABS.find(t => t[0] === args[0]) ? args[0] : 'overview';
     const b = badges();
-    const views = { overview: vOverview, orders: vOrders, jobs: vJobs, invoices: vInvoices, clients: vClients, files: vFiles, stock: vStock, prices: vPrices, settings: vSettings };
+    const views = { overview: vOverview, orders: vOrders, jobs: vJobs, invoices: vInvoices, clients: vClients, files: vFiles, stock: vStock, brands: vBrands, prices: vPrices, settings: vSettings };
     return `<div class="adm">
       <aside class="adm__side">
         <a href="#/admin" class="brand"><img class="brand__logo" src="rubix-logo-sm.png" alt="" width="38" height="38"><span class="brand__name" style="color:#fff">RUBIX <em>ADMIN</em><small>Studio · Invoices</small></span></a>
@@ -236,7 +266,7 @@ const moreBtn = (key, shown, total) => shown < total ? `<div class="more"><butto
 /* =================================================================
    OVERVIEW
    ================================================================= */
-function revenueOf(o) { return ['sold', 'dispatched', 'delivered'].includes(o.status) ? num(o.total) : 0; }
+function revenueOf(o) { return ORDER_STOCKED.includes(o.status) ? num(o.total) : 0; }
 function vOverview() {
   const today = new Date().toDateString();
   const soldToday = AD.orders.filter(o => revenueOf(o) && o.soldAt && new Date(o.soldAt).toDateString() === today);
@@ -268,7 +298,7 @@ function vOverview() {
       <svg viewBox="0 0 280 120" width="100%" height="150" role="img" aria-label="Revenue chart">${rev.map((v, i) => { const h = Math.max(2, v / max * 90); return `<rect x="${i * 40 + 8}" y="${100 - h}" width="24" height="${h}" rx="5" fill="${i === 6 ? '#00A88F' : '#0F1B2D'}"><title>${days[i].toDateString()}: ${money(v)}</title></rect><text x="${i * 40 + 20}" y="116" text-anchor="middle" font-size="9" fill="#8A8A82" font-family="Nunito">${days[i].toLocaleDateString('en-GB', { weekday: 'short' })}</text>`; }).join('')}</svg>
     </div></div>
     <div class="panel"><div class="panel__head"><h3>Low stock</h3><a href="#/admin/stock" class="link" style="font-size:13px">Manage stock</a></div><div class="panel__body">
-      ${low.length ? low.map(p => `<div class="mini"><span class="inv__img" style="width:36px;height:36px;padding:3px">${p.image ? imgTag(p.image) : teeSVG(p.color)}</span><div class="grow"><b>${esc(p.name)}</b><div class="muted" style="font-size:12px">${esc(p.restock || '')}</div></div><span class="pill ${p.stock <= 0 ? 'pill--red' : 'pill--amber'}">${p.stock} left</span></div>`).join('') : `<p class="muted" style="padding:14px 0">Every product has more than 20 pieces.</p>`}
+      ${low.length ? low.map(p => `<div class="mini"><span class="inv__img" style="width:36px;height:36px;padding:3px">${photosOf(p).length ? imgTag(photosOf(p)[0]) : teeSVG(p.color)}</span><div class="grow"><b>${esc(p.name)}</b><div class="muted" style="font-size:12px">${esc(p.restock || '')}</div></div><span class="pill ${p.stock <= 0 ? 'pill--red' : 'pill--amber'}">${p.stock} left</span></div>`).join('') : `<p class="muted" style="padding:14px 0">Every product has more than 20 pieces.</p>`}
     </div></div>
     <div class="panel"><div class="panel__head"><h3>File storage</h3><a href="#/admin/files" class="link" style="font-size:13px">Manage files</a></div><div class="panel__body" style="padding-top:14px">
       <div class="row row--between" style="font-size:13px"><span>${fmtBytes(bytes)} used</span><span class="muted">Firestore free tier: 1 GB</span></div>
@@ -285,14 +315,12 @@ function vOverview() {
 function orderCard(o) {
   const s = o.status || 'pending';
   const items = (o.items || []).map(l => `<div class="row row--between" style="gap:8px;padding:2px 0"><span class="trunc">${esc(l.name)}${l.variant ? ` <span class="pill">${esc(l.variant)}</span>` : ''} <span class="mute2">× ${l.qty}</span> ${l.tier === 'Wholesale' ? '<span class="pill pill--moss">W</span>' : ''}</span><b>${money(l.lineTotal)}</b></div>`).join('');
-  const acts = {
-    pending: `<button class="btn btn--dark btn--sm" data-act="ordConfirm" data-id="${esc(o.id)}">${ico('check', 'i--sm')} Confirm &amp; deduct stock</button><button class="btn btn--danger btn--sm" data-act="ordStatus" data-s="cancelled" data-id="${esc(o.id)}">Cancel</button>`,
-    sold: `<button class="btn btn--dark btn--sm" data-act="ordStatus" data-s="dispatched" data-id="${esc(o.id)}">${ico('truck', 'i--sm')} ${o.fulfilment === 'Pickup' ? 'Ready for pickup' : 'On the way'}</button><button class="btn btn--ghost btn--sm" data-act="ordStatus" data-s="delivered" data-id="${esc(o.id)}">Completed</button><button class="btn btn--danger btn--sm" data-act="ordStatus" data-s="cancelled" data-id="${esc(o.id)}">Cancel &amp; restock</button>`,
-    dispatched: `<button class="btn btn--dark btn--sm" data-act="ordStatus" data-s="delivered" data-id="${esc(o.id)}">${ico('check', 'i--sm')} Mark completed</button><button class="btn btn--danger btn--sm" data-act="ordStatus" data-s="cancelled" data-id="${esc(o.id)}">Cancel &amp; restock</button>`
-  }[s] || '';
+  const next = { pending: ['sold', `${ico('check', 'i--sm')} Confirm &amp; deduct stock`], sold: ['packing', `${ico('box', 'i--sm')} Start packing`], packing: ['dispatched', `${ico('truck', 'i--sm')} ${o.fulfilment === 'Pickup' ? 'Ready for pickup' : 'On the way'}`], dispatched: ['delivered', `${ico('check', 'i--sm')} Mark completed`] }[s];
+  const acts = `${next ? `<button class="btn btn--dark btn--sm" data-act="ordStatus" data-s="${next[0]}" data-id="${esc(o.id)}">${next[1]}</button>` : ''}
+    <label class="row" style="gap:8px"><span class="kicker">Status</span><select class="select input--sm" style="min-height:36px;width:auto;padding-right:34px" data-onchange="ordStatusSel" data-id="${esc(o.id)}">${[...ORDER_FLOW, ['cancelled', 'Cancelled']].map(([v]) => `<option value="${v}" ${v === s ? 'selected' : ''}>${statusLabel('order', v, o.fulfilment)}</option>`).join('')}</select></label>`;
   return `<div class="rcard">
     <div class="rcard__head"><div class="grow">
-      <div class="row row--wrap" style="gap:6px"><span class="rcard__ref">${esc(o.id)}</span>${statusPill('order', s)}${o.rubix ? '<span class="pill pill--moss">RUBIX</span>' : ''}${o.hasPrint ? '<span class="pill pill--violet">+ Print job</span>' : ''}<span class="pill">${o.userId ? 'Registered' : 'Guest'}</span></div>
+      <div class="row row--wrap" style="gap:6px"><span class="rcard__ref">${esc(o.id)}</span>${statusPill('order', s, o.fulfilment)}${(o.items || []).some(l => l.brandId) ? '<span class="pill pill--gold">Brand merch</span>' : ''}${o.rubix ? '<span class="pill pill--moss">RUBIX</span>' : ''}${o.hasPrint ? '<span class="pill pill--violet">+ Print job</span>' : ''}<span class="pill">${o.userId ? 'Registered' : 'Guest'}</span></div>
       <div class="muted" style="font-size:12px;margin-top:4px">${fmtDate(tsMs(o.createdAt))} · ${o.payment === 'momo' ? 'Mobile Money' : 'Pay on delivery'} · ${esc(o.fulfilment || 'Delivery')}</div></div>
       <div style="text-align:right"><b style="font-size:19px">${money(o.total)}</b><div class="kicker" style="font-size:9.5px">${pluralize(num(o.shirtCount), 'piece')}</div></div></div>
     <div class="rcard__grid">
@@ -300,6 +328,8 @@ function orderCard(o) {
       <div class="rbox"><p class="kicker">Items</p>${items}${o.discount ? `<div class="row row--between ok" style="padding-top:4px;border-top:1px solid var(--line);margin-top:4px"><span>RUBIX discount</span><b>−${money(o.discount)}</b></div>` : ''}</div>
     </div>
     ${o.notes ? `<div class="note" style="margin-top:10px">${ico('info')}<div>${esc(o.notes)}</div></div>` : ''}
+    ${o.stockShort ? `<div class="note" style="margin-top:10px;background:var(--amber-bg);color:var(--amber)">${ico('alert')}<div>Confirmed with low stock: ${esc(o.stockShort.join(' · '))}</div></div>` : ''}
+    ${o.statusLog?.length ? `<p class="muted" style="font-size:11.5px;margin-top:8px">${o.statusLog.slice(-4).map(x => `${statusLabel('order', x.s, o.fulfilment)} ${ago(x.at)}`).join(' → ')}</p>` : ''}
     <div class="rcard__acts">${acts}<span class="sp"></span>
       <button class="btn btn--ghost btn--sm" data-act="ivFromOrder" data-kind="order" data-id="${esc(o.id)}" title="Create invoice">${ico('receipt', 'i--sm')}<span class="hide-sm">Invoice</span></button>
       <button class="btn btn--wa btn--sm" data-act="waCustomer" data-phone="${esc(o.customer?.phone || '')}" data-ref="${esc(o.id)}" title="WhatsApp customer">${WA_ICON}<span class="hide-sm">Customer</span></button>
@@ -309,17 +339,18 @@ function orderCard(o) {
 function vOrders() {
   if (!AD.loaded.orders) return head('Store', 'Shop orders') + loading();
   const f = AD.filter.orders || 'open', q = AD.q.orders || '';
-  const groups = { open: ['pending', 'sold', 'dispatched'], pending: ['pending'], sold: ['sold'], dispatched: ['dispatched'], delivered: ['delivered'], cancelled: ['cancelled'], all: null };
+  const groups = { open: ORDER_OPEN, pending: ['pending'], sold: ['sold'], packing: ['packing'], dispatched: ['dispatched'], delivered: ['delivered'], cancelled: ['cancelled'], all: null };
   const base = AD.orders.filter(o => match(q, o.id, o.customer?.name, o.customer?.phone, o.customer?.location));
   const list = base.filter(o => !groups[f] || groups[f].includes(o.status || 'pending'));
   const lim = AD.limit.orders || 30;
   const chip = (v, l) => `<button class="chip ${f === v ? 'on' : ''}" data-act="adFilter" data-key="orders" data-v="${v}">${l}<span class="n">${base.filter(o => !groups[v] || groups[v].includes(o.status || 'pending')).length}</span></button>`;
   return `${head('Store', 'Shop orders', `<button class="btn btn--ghost btn--sm" data-act="csvOrders">${ico('download', 'i--sm')} Export CSV</button>`)}
     <div class="toolbar">${searchBox('orders', 'Search by reference, name, phone or location')}</div>
-    <div class="chips" style="margin-bottom:14px">${chip('open', 'Open')}${chip('pending', 'Received')}${chip('sold', 'Confirmed')}${chip('dispatched', 'On the way')}${chip('delivered', 'Completed')}${chip('cancelled', 'Cancelled')}${chip('all', 'All')}</div>
+    <div class="chips" style="margin-bottom:14px">${chip('open', 'Open')}${chip('pending', 'Received')}${chip('sold', 'Confirmed')}${chip('packing', 'Packing')}${chip('dispatched', 'On the way / pickup')}${chip('delivered', 'Completed')}${chip('cancelled', 'Cancelled')}${chip('all', 'All')}</div>
     ${list.length ? list.slice(0, lim).map(orderCard).join('') + moreBtn('orders', lim, list.length) : `<div class="empty">${ico('bag')}<b>No orders here</b>${q ? 'Try a different search.' : `Orders from the last ${CFG.ADMIN_WINDOW_DAYS} days show here.`}</div>`}`;
 }
 ACT.ordConfirm = el => confirmOrder(el.dataset.id);
+ACT.ordStatusSel = el => setOrderStatus(el.dataset.id, el.value);
 ACT.ordStatus = el => setOrderStatus(el.dataset.id, el.dataset.s);
 ACT.delRecord = el => deleteRecord(el.dataset.kind, el.dataset.id);
 ACT.waCustomer = el => { if (!el.dataset.phone) return toast('No phone number on this record', 'err'); openUrl(waLink(`Hello! This is RUBIX ONLINE STORE about your order ${el.dataset.ref}.`, intlPhone(el.dataset.phone))); };
@@ -353,6 +384,7 @@ function jobCard(r) {
       <div class="rbox"><p class="kicker">Customer</p><b>${esc(r.name)}</b><div>${telLink(r.phone)}</div><div class="muted">${esc(r.address || '')}</div></div>
       <div class="rbox"><p class="kicker">${shirt ? 'Brief' : 'Items'}</p>${brief}</div>
     </div>
+    ${r.statusLog?.length ? `<p class="muted" style="font-size:11.5px;margin-top:8px">${r.statusLog.slice(-4).map(x => `${statusLabel('print', x.s)} ${ago(x.at)}`).join(' → ')}</p>` : ''}
     ${files.length ? `<div class="files">${files.map(f => fileRow(f, true)).join('')}</div>` : r.filesRemoved ? `<p class="muted" style="font-size:12px;margin-top:8px">${pluralize(r.filesRemoved, 'file')} deleted</p>` : ''}
     <div class="rcard__acts">
       <label class="row" style="gap:8px"><span class="kicker">Status</span><select class="select input--sm" style="min-height:36px;width:auto;padding-right:34px" data-onchange="jobStatus" data-id="${esc(r.id)}">${[...PRINT_FLOW, ['cancelled', 'Cancelled']].map(([v, l]) => `<option value="${v}" ${v === s ? 'selected' : ''}>${l}</option>`).join('')}</select></label>
@@ -451,12 +483,13 @@ function vStock() {
   return `${head('Shop catalog', 'Stock', `<button class="btn btn--dark btn--sm" data-act="prodEdit">${ico('plus', 'i--sm')} Add product</button>`)}
     <div class="panel" style="padding:4px 18px;margin-bottom:16px"><div class="setting"><div><b>Show stock count &amp; restock timeline</b><small>Turn off to hide how many pieces are left from customers. Sold-out items stay disabled either way.</small></div>
       <label class="switch"><input type="checkbox" data-onchange="stockToggle" ${show ? 'checked' : ''}><i></i></label></div></div>
-    <div class="stack">${S.products.map(p => {
+    ${S.products.some(p => p.brandId) ? `<p class="hint" style="margin:-4px 0 12px">Brand merch is listed after the blanks. Add or edit brand pieces under <a class="link" href="#/admin/brands">Brands</a>.</p>` : ''}
+    <div class="stack">${[...blanks(), ...S.products.filter(p => p.brandId)].map(p => {
       const pct = p.initial > 0 ? Math.max(0, Math.min(100, p.stock / p.initial * 100)) : 0;
       return `<div class="rcard" style="margin:0">
         <div class="inv">
-          <div class="inv__img">${p.image ? imgTag(p.image, p.name) : teeSVG(p.color)}</div>
-          <div style="min-width:0"><b>${esc(p.name)}</b><div class="muted" style="font-size:12.5px">${p.wholesaleOnly ? 'Wholesale only' : `Retail ${p.retail != null ? money(p.retail) : '—'}`} · Wholesale ${money(p.wholesale)}</div>
+          <div class="inv__img">${photosOf(p).length ? imgTag(photosOf(p)[0], p.name) : teeSVG(p.color)}</div>
+          <div style="min-width:0"><b>${p.brandId ? `<span class="pill pill--gold" style="margin-right:6px">${esc((getBrand(p.brandId) || {}).name || 'Brand')}</span>` : ''}${esc(p.name)}</b><div class="muted" style="font-size:12.5px">${p.brandId ? `${money(p.retail ?? p.wholesale)} each${p.wholesale != null && p.retail != null ? ` · ${money(p.wholesale)} at 12+` : ''}` : `${p.wholesaleOnly ? 'Wholesale only' : `Retail ${p.retail != null ? money(p.retail) : '—'}`} · Wholesale ${money(p.wholesale)}`}</div>
             <div class="bar" style="max-width:240px"><i class="${p.stock <= 0 ? 'bg-out' : pct <= 15 || p.stock <= 20 ? 'bg-low' : 'bg-ok'}" style="width:${pct}%"></i></div></div>
           <div class="row"><span class="pill ${p.stock <= 0 ? 'pill--red' : p.stock <= 20 ? 'pill--amber' : 'pill--moss'}">${p.stock} / ${p.initial}</span><button class="btn btn--ghost btn--sm" data-act="prodEdit" data-id="${esc(p.id)}">${ico('edit', 'i--sm')} Edit</button></div>
         </div>
@@ -482,6 +515,7 @@ ACT.invText = el => safely('restock text', async () => { await mutateCatalog(d =
 /* product editor */
 ACT.prodEdit = el => {
   const p = el.dataset.id ? getProduct(el.dataset.id) : null;
+  if (p && p.brandId) return ACT.bItemEdit(el);
   const d = p || { name: '', tag: '', retail: 60, wholesale: 55, wholesaleOnly: false, initial: 100, stock: 100, restock: 'Next shipment in 7 days', color: '#1C1C1C', swatches: ['#1C1C1C', '#F2F0EA'], sizes: SIZES_DEFAULT, image: '' };
   let image = d.image || '';
   const preview = root => { $('#pe-prev', root).innerHTML = image ? imgTag(image) : teeSVG($('#pe-color', root).value); hydrateMedia(root); };
@@ -548,6 +582,159 @@ ACT.prodEdit = el => {
 };
 
 /* =================================================================
+   BRANDS (branded shop: clothes we printed for other brands)
+   Brands live in the catalog doc's `brands` list. Their pieces are products with a brandId,
+   so stock, the bag, checkout and Confirm & deduct stock work exactly like blanks.
+   ================================================================= */
+function vBrands() {
+  const list = [...S.brands].sort((a, b) => num(a.order) - num(b.order) || String(a.name).localeCompare(b.name));
+  return `${head('Branded shop', 'Brands', `<a href="#/brands" target="_blank" class="btn btn--ghost btn--sm">${ico('eye', 'i--sm')} View shop</a><button class="btn btn--dark btn--sm" data-act="brandEdit">${ico('plus', 'i--sm')} Add brand</button>`)}
+    <p class="hint" style="margin:-6px 0 14px">Add the brands you've printed for, then their pieces. Customers see them under <b>Brands</b> and order like any other item; orders arrive in Shop orders with a “Brand merch” tag. The ${CFG.RUBIX_CODE} code doesn't discount brand merch.</p>
+    ${list.length ? `<div class="stack">${list.map(b => {
+      const items = brandItems(b.id, true);
+      return `<div class="panel"><div class="panel__head">
+        <div class="row" style="min-width:0">${brandLogo(b, 'blogo--sm')}<div style="min-width:0"><h3 class="trunc">${esc(b.name)}</h3><div class="muted" style="font-size:12.5px">${esc(b.tagline || '')}</div></div>
+          ${b.active === false ? '<span class="pill">Hidden</span>' : '<span class="pill pill--moss">Live</span>'}</div>
+        <div class="row row--wrap"><a class="btn btn--ghost btn--sm" href="#/brand/${esc(b.id)}" target="_blank">${ico('eye', 'i--sm')}<span class="hide-sm">Page</span></a><button class="btn btn--ghost btn--sm" data-act="brandEdit" data-id="${esc(b.id)}">${ico('edit', 'i--sm')} Edit brand</button><button class="btn btn--teal btn--sm" data-act="bItemEdit" data-brand="${esc(b.id)}">${ico('plus', 'i--sm')} Add piece</button></div></div>
+        <div class="panel__body">${items.length ? items.map(p => `<div class="mini"><span class="inv__img" style="width:48px;height:48px;padding:3px">${photosOf(p).length ? imgTag(photosOf(p)[0], p.name) : teeSVG(p.color)}</span>
+          <div class="grow" style="min-width:0"><b>${esc(p.name)}</b>${p.active === false ? ' <span class="pill">Hidden</span>' : ''}<div class="muted" style="font-size:12px">${money(p.retail ?? p.wholesale)} · ${esc(sizesOf(p).join(' '))} · ${pluralize((p.swatches || []).length || 1, 'colour')}</div></div>
+          <span class="pill ${p.stock <= 0 ? 'pill--red' : p.stock <= 5 ? 'pill--amber' : 'pill--moss'}">${p.stock} in stock</span>
+          <button class="btn btn--ghost btn--xs" data-act="bItemEdit" data-id="${esc(p.id)}">${ico('edit', 'i--sm')}<span class="hide-sm">Edit</span></button></div>`).join('')
+          : `<p class="muted" style="padding:14px 0;font-size:13px">No pieces yet. <button class="link" data-act="bItemEdit" data-brand="${esc(b.id)}">Add the first one</button></p>`}</div></div>`;
+    }).join('')}</div>` : `<div class="empty">${ico('star')}<b>No brands yet</b>Add a brand you've printed for, then add its pieces.<div style="margin-top:14px"><button class="btn btn--dark btn--sm" data-act="brandEdit">${ico('plus', 'i--sm')} Add brand</button></div></div>`}`;
+}
+const slugify = t => String(t || '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 40) || 'brand';
+async function pickImage(root, inputSel, done) {
+  const f = $(inputSel, root).files[0]; if (!f) return;
+  if (!f.type.startsWith('image/')) return toast('Choose an image file', 'err');
+  Busy.show('Uploading image…');
+  try { done(await uploadProductImage(f)); } catch (e) { toast('Image upload failed: ' + (e.code || e.message), 'err'); }
+  Busy.hide(); $(inputSel, root).value = '';
+}
+ACT.brandEdit = el => {
+  const b = el.dataset.id ? getBrand(el.dataset.id) : null;
+  const d = b || { name: '', tagline: '', about: '', instagram: '', website: '', color: '#111111', logo: '', cover: '', active: true };
+  let logo = d.logo || '', cover = d.cover || '';
+  const prev = root => { $('#be-logo', root).innerHTML = brandLogo({ name: $('#be-name', root).value || '?', logo }, 'blogo--sm'); $('#be-cover', root).innerHTML = cover ? imgTag(cover) : '<span class="muted" style="font-size:12px">No cover photo</span>'; hydrateMedia(root); };
+  modal({
+    title: b ? 'Edit brand' : 'Add brand',
+    body: `<div class="form-grid">
+      <div class="full row" style="gap:14px;align-items:center"><div id="be-logo"></div><label class="btn btn--ghost btn--sm" style="cursor:pointer">${ico('upload', 'i--sm')} Logo<input id="be-logo-f" type="file" accept="image/*" hidden></label><button type="button" class="link" id="be-logo-x" style="font-size:12px">Remove</button></div>
+      <label class="field"><span>Brand name</span><input id="be-name" class="input" maxlength="50" value="${esc(d.name)}" autofocus></label>
+      <label class="field"><span>Tagline</span><input id="be-tag" class="input" maxlength="80" placeholder="e.g. Streetwear from Osu" value="${esc(d.tagline || '')}"></label>
+      <label class="field full"><span>About the brand (optional)</span><textarea id="be-about" class="textarea" maxlength="600" style="min-height:80px">${esc(d.about || '')}</textarea></label>
+      <label class="field"><span>Instagram (optional)</span><input id="be-ig" class="input" placeholder="@brandname" value="${esc(d.instagram || '')}"></label>
+      <label class="field"><span>Website (optional)</span><input id="be-web" class="input" placeholder="https://…" value="${esc(d.website || '')}"></label>
+      <label class="field"><span>Brand colour</span><input id="be-color" class="input" type="color" value="${/^#[0-9a-f]{6}$/i.test(d.color || '') ? d.color : '#111111'}" style="padding:4px;height:48px"></label>
+      <label class="field"><span>Show in the shop</span><select id="be-active" class="select"><option value="1" ${d.active !== false ? 'selected' : ''}>Yes, live</option><option value="0" ${d.active === false ? 'selected' : ''}>No, hidden</option></select></label>
+      <div class="full"><p class="field" style="margin-bottom:6px"><span>Cover photo (optional)</span></p><div class="row" style="gap:12px;align-items:center"><div id="be-cover" class="be-cover"></div><div class="stack"><label class="btn btn--ghost btn--sm" style="cursor:pointer">${ico('upload', 'i--sm')} Upload<input id="be-cover-f" type="file" accept="image/*" hidden></label><button type="button" class="link" id="be-cover-x" style="font-size:12px">Remove</button></div></div></div>
+    </div>`,
+    buttons: [
+      ...(b ? [{ label: 'Delete', cls: 'btn--danger', onClick: async () => {
+        const n = brandItems(b.id, true).length;
+        if (!(await confirmBox('Delete brand?', `“${esc(b.name)}”${n ? ` and its ${pluralize(n, 'piece')}` : ''} will be removed from the shop. Past orders are kept.`, 'Delete', true))) return false;
+        await safely('delete brand', () => mutateCatalog(c => { c.brands = (c.brands || []).filter(x => x.id !== b.id); c.products = c.products.filter(p => p.brandId !== b.id); }));
+        toast('Brand deleted');
+      } }] : []),
+      { label: 'Cancel', value: null },
+      { label: 'Save brand', cls: 'btn--dark', onClick: async root => {
+        const g = id => $('#' + id, root);
+        const name = g('be-name').value.trim();
+        if (name.length < 2) { toast('Enter the brand name', 'err'); return false; }
+        const web = g('be-web').value.trim();
+        if (web && !/^https?:\/\//i.test(web)) { toast('Website must start with https://', 'err'); return false; }
+        const payload = { name, tagline: g('be-tag').value.trim(), about: g('be-about').value.trim(), instagram: g('be-ig').value.trim(), website: web, color: g('be-color').value, logo, cover, active: g('be-active').value === '1' };
+        Busy.show('Saving…');
+        try {
+          await mutateCatalog(c => {
+            c.brands = c.brands || [];
+            if (b) Object.assign(c.brands.find(x => x.id === b.id) || {}, payload);
+            else { let id = slugify(name); while (c.brands.some(x => x.id === id)) id += '-' + rand(2).toLowerCase(); c.brands.push({ id, order: c.brands.length + 1, createdAt: Date.now(), ...payload }); }
+          });
+        } catch (e) { Busy.hide(); toast(e.code === 'permission-denied' ? 'Permission denied' : e.message, 'err'); return false; }
+        Busy.hide(); toast(b ? 'Brand updated' : 'Brand added — now add its pieces');
+      } }
+    ],
+    onOpen: root => {
+      prev(root);
+      $('#be-name', root).oninput = () => prev(root);
+      $('#be-logo-f', root).onchange = () => pickImage(root, '#be-logo-f', u => { logo = u; prev(root); });
+      $('#be-cover-f', root).onchange = () => pickImage(root, '#be-cover-f', u => { cover = u; prev(root); });
+      $('#be-logo-x', root).onclick = () => { logo = ''; prev(root); };
+      $('#be-cover-x', root).onclick = () => { cover = ''; prev(root); };
+    }
+  });
+};
+ACT.bItemEdit = el => {
+  const p = el.dataset.id ? getProduct(el.dataset.id) : null;
+  const brandId = p ? p.brandId : el.dataset.brand;
+  if (!S.brands.length) return toast('Add a brand first', 'err');
+  const d = p || { name: '', tag: '', retail: 150, wholesale: null, stock: 20, swatches: ['#1C1C1C'], color: '#1C1C1C', sizes: SIZES_DEFAULT, images: [], active: true, restock: '' };
+  let images = photosOf(d).slice(0, 6);
+  const gallery = root => { $('#bi-gal', root).innerHTML = images.map((im, i) => `<div class="bi-ph">${imgTag(im)}<span class="bi-ph__acts">${i ? `<button type="button" data-bi-first="${i}" title="Make main photo">★</button>` : '<b>Main</b>'}<button type="button" data-bi-rm="${i}" aria-label="Remove">✕</button></span></div>`).join('') || '<p class="muted" style="font-size:12.5px">No photos yet. The first photo is the one shown in the shop.</p>'; hydrateMedia(root); };
+  modal({
+    title: p ? 'Edit brand piece' : 'Add brand piece',
+    body: `<div class="form-grid">
+      <label class="field"><span>Brand</span><select id="bi-brand" class="select">${S.brands.map(b => `<option value="${esc(b.id)}" ${b.id === brandId ? 'selected' : ''}>${esc(b.name)}</option>`).join('')}</select></label>
+      <label class="field"><span>Piece name</span><input id="bi-name" class="input" maxlength="60" placeholder="e.g. Logo Tee — 300gsm" value="${esc(d.name)}" autofocus></label>
+      <label class="field full"><span>Short description (optional)</span><input id="bi-tag" class="input" maxlength="90" placeholder="e.g. Heavyweight tee, screen-printed front and back" value="${esc(d.tag || '')}"></label>
+      <label class="field"><span>Price per piece (GH₵)</span><input id="bi-price" class="input" type="number" min="0" step="0.5" value="${d.retail ?? d.wholesale ?? ''}"></label>
+      <label class="field"><span>Price at 12+ pcs (optional)</span><input id="bi-bulk" class="input" type="number" min="0" step="0.5" placeholder="Leave empty for one price" value="${d.retail != null && d.wholesale != null ? d.wholesale : ''}"></label>
+      <label class="field"><span>Pieces in stock</span><input id="bi-stock" class="input" type="number" min="0" value="${num(d.stock)}"></label>
+      <label class="field"><span>Show in the shop</span><select id="bi-active" class="select"><option value="1" ${d.active !== false ? 'selected' : ''}>Yes</option><option value="0" ${d.active === false ? 'selected' : ''}>No, hidden</option></select></label>
+      <label class="field full"><span>Colours (name + hex, comma separated)</span><input id="bi-sw" class="input" placeholder="Black #1C1C1C, Cream #F2F0EA" value="${esc((d.swatches || []).map(h => `${colourName(d, h) !== h ? colourName(d, h) + ' ' : ''}${h}`).join(', '))}"></label>
+      <label class="field full"><span>Sizes (comma separated)</span><input id="bi-sizes" class="input" placeholder="S, M, L, XL, XXL" value="${esc(sizesOf(d).join(', '))}"></label>
+      <div class="full"><p class="field" style="margin-bottom:6px"><span>Photos (up to 6)</span></p><div id="bi-gal" class="bi-gal"></div>
+        <label class="btn btn--ghost btn--sm" style="cursor:pointer;margin-top:8px">${ico('upload', 'i--sm')} Add photos<input id="bi-files" type="file" accept="image/*" multiple hidden></label></div>
+    </div>`,
+    buttons: [
+      ...(p ? [{ label: 'Delete', cls: 'btn--danger', onClick: async () => {
+        if (!(await confirmBox('Delete piece?', `“${esc(p.name)}” will be removed from the brand shop.`, 'Delete', true))) return false;
+        await safely('delete piece', () => mutateCatalog(c => { c.products = c.products.filter(x => x.id !== p.id); }));
+        toast('Piece deleted');
+      } }] : []),
+      { label: 'Cancel', value: null },
+      { label: 'Save piece', cls: 'btn--dark', onClick: async root => {
+        const g = id => $('#' + id, root);
+        const name = g('bi-name').value.trim(), price = num(g('bi-price').value), bulkRaw = g('bi-bulk').value.trim(), bulk = bulkRaw === '' ? null : num(bulkRaw);
+        if (name.length < 2) { toast('Enter a name for the piece', 'err'); return false; }
+        if (price <= 0) { toast('Enter the price per piece', 'err'); return false; }
+        if (bulk !== null && (bulk <= 0 || bulk > price)) { toast('The 12+ price must be above 0 and not more than the normal price', 'err'); return false; }
+        const colorNames = {}, sw = [];
+        g('bi-sw').value.split(',').map(x => x.trim()).forEach(x => { const m = x.match(/^(.*?)\s*(#(?:[0-9a-f]{3}|[0-9a-f]{6}))$/i); if (!m) return; const hex = m[2].toUpperCase(); if (sw.includes(hex)) return; sw.push(hex); if (m[1].trim()) colorNames[hex] = m[1].trim(); });
+        if (!sw.length) { toast('Add at least one colour, e.g. Black #1C1C1C', 'err'); return false; }
+        const sizes = [...new Set(g('bi-sizes').value.split(',').map(x => x.trim().toUpperCase()).filter(Boolean))].slice(0, 12);
+        const stock = Math.max(0, Math.floor(num(g('bi-stock').value)));
+        const payload = { brandId: g('bi-brand').value, name, tag: g('bi-tag').value.trim(), retail: price, wholesale: bulk, wholesaleOnly: false, stock, initial: Math.max(stock, num(p && p.initial), 1),
+          color: sw[0], swatches: sw, colorNames, sizes: sizes.length ? sizes : SIZES_DEFAULT, images, image: images[0] || '', active: g('bi-active').value === '1', restock: p ? p.restock || '' : '' };
+        Busy.show('Saving…');
+        try { await mutateCatalog(c => { if (p) Object.assign(c.products.find(x => x.id === p.id) || {}, payload); else c.products.push({ id: 'b' + Date.now().toString(36), ...payload }); }); }
+        catch (e) { Busy.hide(); toast(e.code === 'permission-denied' ? 'Permission denied' : e.message, 'err'); return false; }
+        Busy.hide(); toast(p ? 'Piece updated' : 'Piece added');
+      } }
+    ],
+    onOpen: root => {
+      gallery(root);
+      $('#bi-gal', root).onclick = e => {
+        const rm = e.target.closest('[data-bi-rm]'), first = e.target.closest('[data-bi-first]');
+        if (rm) { images.splice(num(rm.dataset.biRm), 1); gallery(root); }
+        if (first) { const i = num(first.dataset.biFirst); images.unshift(images.splice(i, 1)[0]); gallery(root); }
+      };
+      $('#bi-files', root).onchange = async e => {
+        const files = Array.from(e.target.files || []).filter(f => f.type.startsWith('image/'));
+        const room = 6 - images.length;
+        if (!files.length) return;
+        if (room <= 0) return toast('Up to 6 photos — remove one first', 'err');
+        Busy.show('Uploading photos…');
+        try { for (let i = 0; i < Math.min(room, files.length); i++) { Busy.progress(i / files.length, files[i].name); images.push(await uploadProductImage(files[i])); } }
+        catch (err) { toast('Upload failed: ' + (err.code || err.message), 'err'); }
+        Busy.hide(); e.target.value = ''; gallery(root);
+      };
+    }
+  });
+};
+
+/* =================================================================
    PRICE LIST (print catalog)
    ================================================================= */
 function vPrices() {
@@ -556,25 +743,61 @@ function vPrices() {
   const list = S.printProducts.filter(p => (cat === 'all' || p.category === cat) && match(q, p.name, p.category));
   const dirty = Object.keys(AD.pcEdits).length;
   const val = (p, f) => AD.pcEdits[p.id]?.[f] ?? p[f];
+  const pending = priceListChanges().length;
   return `${head('Print services', 'Price list', `${dirty ? `<button class="btn btn--gold btn--sm" data-act="pcSaveAll">${ico('check', 'i--sm')} Save ${pluralize(dirty, 'change')}</button>` : ''}<button class="btn btn--dark btn--sm" data-act="pcAdd">${ico('plus', 'i--sm')} Add item</button>`)}
+    ${pending ? `<div class="note note--gold" style="margin-bottom:14px;align-items:center;flex-wrap:wrap">${ico('tag')}<div class="grow" style="min-width:200px"><b>New price list (Dec 2026) is ready</b> · ${pluralize(pending, 'item')} to update. No minimum order and no small-order fees.</div><button class="btn btn--dark btn--sm" data-act="pcApplyNew">Review &amp; apply</button></div>` : ''}
     <div class="toolbar">${searchBox('prices', 'Search items')}<select class="select" style="width:auto;min-height:44px" data-onchange="pcCat"><option value="all">All categories (${S.printProducts.length})</option>${cats.map(c => `<option ${cat === c ? 'selected' : ''} value="${esc(c)}">${esc(c)} (${S.printProducts.filter(p => p.category === c).length})</option>`).join('')}</select></div>
-    <p class="hint" style="margin:-4px 0 12px">Edit any cell, then press Save. Changes show on the public price list instantly. The setup fee applies when a customer orders fewer than the minimum.</p>
+    <p class="hint" style="margin:-4px 0 12px">Edit any cell, then press Save. Changes show on the public price list instantly. Customers can order any quantity from 1 — there are no minimums or small-order fees.</p>
     <div class="tscroll"><table class="ftable">
-      <thead><tr><th>Img</th><th>Name</th><th>Category</th><th>Price GH₵</th><th>Unit</th><th>Fee</th><th>Min qty</th><th>Fee GH₵</th><th></th></tr></thead>
+      <thead><tr><th>Img</th><th>Name</th><th>Category</th><th>Price GH₵</th><th>Unit</th><th></th></tr></thead>
       <tbody>${list.map(p => `<tr class="pc-row ${AD.pcEdits[p.id] ? 'dirty' : ''}">
         <td><label class="thumb" title="Upload image">${p.image ? imgTag(p.image) : ico('upload', 'i--sm')}<input type="file" accept="image/*" hidden data-onchange="pcImg" data-id="${p.id}"></label></td>
         <td><input class="input input--sm" style="min-width:150px" value="${esc(val(p, 'name'))}" data-onchange="pcEdit" id="pc-${p.id}-name" data-oninput="pcEdit" data-id="${p.id}" data-f="name"></td>
         <td><input class="input input--sm" style="min-width:120px" list="pc-cats" value="${esc(val(p, 'category'))}" id="pc-${p.id}-category" data-oninput="pcEdit" data-id="${p.id}" data-f="category"></td>
         <td><input class="input input--sm" style="width:90px" type="number" step="0.01" min="0" value="${val(p, 'price')}" id="pc-${p.id}-price" data-oninput="pcEdit" data-id="${p.id}" data-f="price"></td>
-        <td><select class="select input--sm" style="width:110px;min-height:36px" data-onchange="pcEdit" data-id="${p.id}" data-f="unit"><option value="GHC" ${val(p, 'unit') === 'GHC' ? 'selected' : ''}>each</option><option value="PS" ${val(p, 'unit') === 'PS' ? 'selected' : ''}>per sheet</option></select></td>
-        <td><label class="switch" style="transform:scale(.85)"><input type="checkbox" ${val(p, 'feeEnabled') ? 'checked' : ''} data-onchange="pcEdit" data-id="${p.id}" data-f="feeEnabled"><i></i></label></td>
-        <td><input class="input input--sm" style="width:72px" type="number" min="1" value="${val(p, 'feeMinQty')}" id="pc-${p.id}-feeMinQty" data-oninput="pcEdit" data-id="${p.id}" data-f="feeMinQty"></td>
-        <td><input class="input input--sm" style="width:80px" type="number" min="0" step="0.5" value="${val(p, 'feeAmount')}" id="pc-${p.id}-feeAmount" data-oninput="pcEdit" data-id="${p.id}" data-f="feeAmount"></td>
+        <td><select class="select input--sm" style="width:120px;min-height:36px" data-onchange="pcEdit" data-id="${p.id}" data-f="unit">${UNITS.map(([v, l]) => `<option value="${v}" ${val(p, 'unit') === v ? 'selected' : ''}>${l}</option>`).join('')}</select></td>
         <td style="white-space:nowrap">${AD.pcEdits[p.id] ? `<button class="btn btn--dark btn--xs" data-act="pcSave" data-id="${p.id}">Save</button> ` : ''}<button class="btn btn--ghost btn--xs" data-act="pcDel" data-id="${p.id}" aria-label="Delete">${ico('trash', 'i--sm')}</button></td>
-      </tr>`).join('') || `<tr><td colspan="9" class="muted" style="text-align:center;padding:30px">No items match.</td></tr>`}</tbody></table></div>
+      </tr>`).join('') || `<tr><td colspan="6" class="muted" style="text-align:center;padding:30px">No items match.</td></tr>`}</tbody></table></div>
     <datalist id="pc-cats">${cats.map(c => `<option value="${esc(c)}">`).join('')}</datalist>`;
 }
 ACT.pcCat = el => { AD.pcCat = el.value; rerender(); };
+/* ---------- one-tap update to the Dec 2026 price list ----------
+   Matches live items by category + name, so photos and anything you added yourself are kept. */
+const pkey = p => `${String(p.category).trim().toLowerCase()}|${String(p.name).trim().toLowerCase().replace(/^matt /, 'matte ')}`;
+function priceListChanges() {
+  const live = new Map(S.printProducts.map(p => [pkey(p), p]));
+  return PRINT_SEED.map(n => {
+    const o = live.get(pkey(n));
+    if (!o) return { add: true, n };
+    if (num(o.price) !== n.price || (o.unit || 'GHC') !== n.unit || o.feeEnabled) return { o, n };
+    return null;
+  }).filter(Boolean);
+}
+ACT.pcApplyNew = () => {
+  const ch = priceListChanges();
+  if (!ch.length) return toast('The price list is already up to date');
+  modal({
+    title: 'Apply new price list', body: `<p class="muted" style="font-size:13.5px;margin-bottom:10px">${pluralize(ch.length, 'item')} change. Photos are kept, and small-order fees are switched off on every item.</p>
+      <div class="tscroll" style="max-height:55vh"><table class="ftable"><thead><tr><th>Item</th><th>Old</th><th>New</th></tr></thead><tbody>${ch.map(c => `<tr><td>${esc(c.n.category)} — ${esc(c.n.name)}</td><td>${c.add ? '<span class="pill pill--blue">New item</span>' : `${money(c.o.price)} <small class="muted">${unitLabel(c.o.unit)}</small>`}</td><td><b>${money(c.n.price)}</b> <small class="muted">${unitLabel(c.n.unit)}</small></td></tr>`).join('')}</tbody></table></div>`,
+    buttons: [{ label: 'Cancel' }, { label: 'Apply prices', cls: 'btn--dark', onClick: async () => {
+      Busy.show('Updating prices…');
+      try {
+        await mutateCatalog(d => {
+          const live = new Map(d.printProducts.map(p => [pkey(p), p]));
+          let nextId = Math.max(0, ...d.printProducts.map(p => num(p.id))) + 1;
+          PRINT_SEED.forEach(n => {
+            const o = live.get(pkey(n));
+            if (o) Object.assign(o, { price: n.price, unit: n.unit, feeEnabled: false });
+            else d.printProducts.push({ id: nextId++, name: n.name, category: n.category, price: n.price, unit: n.unit, feeEnabled: false, image: null });
+          });
+          d.printProducts.forEach(p => { p.feeEnabled = false; });
+          d.settings.priceListVersion = PRICE_LIST_VERSION;
+        });
+      } catch (e) { Busy.hide(); toast(e.code === 'permission-denied' ? 'Permission denied' : e.message, 'err'); return false; }
+      Busy.hide(); AD.pcEdits = {}; toast('New prices are live');
+    } }]
+  });
+};
 const pcRerender = debounce(() => rerender(), 500);
 ACT.pcEdit = el => {
   const id = num(el.dataset.id) || el.dataset.id, f = el.dataset.f;
@@ -626,12 +849,12 @@ ACT.pcAdd = () => {
       <label class="field"><span>Name</span><input id="pa-name" class="input" placeholder="e.g. Business cards (100)" autofocus></label>
       <label class="field"><span>Category</span><input id="pa-cat" class="input" list="pa-cats" value="${esc(AD.pcCat !== 'all' ? AD.pcCat : cats[0] || 'Paper')}"><datalist id="pa-cats">${cats.map(c => `<option value="${esc(c)}">`).join('')}</datalist></label>
       <div class="form-grid"><label class="field"><span>Price (GH₵)</span><input id="pa-price" class="input" type="number" min="0" step="0.01" value="1"></label>
-      <label class="field"><span>Unit</span><select id="pa-unit" class="select"><option value="GHC">each</option><option value="PS">per sheet</option></select></label></div></div>`,
+      <label class="field"><span>Unit</span><select id="pa-unit" class="select">${UNITS.map(([v, l]) => `<option value="${v}">${l}</option>`).join('')}</select></label></div></div>`,
     buttons: [{ label: 'Cancel' }, { label: 'Add item', cls: 'btn--dark', onClick: async root => {
       const name = $('#pa-name', root).value.trim(), category = $('#pa-cat', root).value.trim(), price = num($('#pa-price', root).value);
       if (!name || !category) { toast('Enter a name and category', 'err'); return false; }
       if (price < 0) { toast('Price must be 0 or more', 'err'); return false; }
-      try { await mutateCatalog(d => { const id = Math.max(0, ...d.printProducts.map(p => num(p.id))) + 1; d.printProducts.push({ id, name, category, price, unit: $('#pa-unit', root).value, feeEnabled: false, feeMinQty: 12, feeAmount: 50, image: null }); }); }
+      try { await mutateCatalog(d => { const id = Math.max(0, ...d.printProducts.map(p => num(p.id))) + 1; d.printProducts.push({ id, name, category, price, unit: $('#pa-unit', root).value, feeEnabled: false, image: null }); }); }
       catch (e) { toast(e.code === 'permission-denied' ? 'Permission denied' : e.message, 'err'); return false; }
       toast(`Added “${name}”`);
     } }]
@@ -675,7 +898,7 @@ function frontPanel() {
   const best = (typeof bestSeller === 'function' ? bestSeller() : null) || {};
   return `<div class="panel" style="grid-column:1/-1"><div class="panel__head"><h3>Shop front &amp; best seller</h3><span class="muted" style="font-size:12.5px">Images on the home page and the shop banner · rotate every few seconds</span></div><div class="panel__body" style="padding-top:14px">
     <div class="setting" style="padding-top:0"><div><b>Best seller</b><small>Gets a “Best seller” badge, comes first in the shop, and shows on the home page. Its picture is the product image (Stock → Edit).</small></div>
-      <select class="select" style="width:auto;min-width:220px;min-height:40px" data-onchange="frontBest"><option value="">Automatic (first in stock)</option>${S.products.map(p => `<option value="${esc(p.id)}" ${S.settings.bestSellerId === p.id ? 'selected' : ''}>${esc(p.name)}</option>`).join('')}</select></div>
+      <select class="select" style="width:auto;min-width:220px;min-height:40px" data-onchange="frontBest"><option value="">Automatic (first in stock)</option>${blanks().map(p => `<option value="${esc(p.id)}" ${S.settings.bestSellerId === p.id ? 'selected' : ''}>${esc(p.name)}</option>`).join('')}</select></div>
     <div class="fslides">${slides.map((sl, i) => `<div class="fslide">
       <div class="fslide__img">${imgTag(sl.image, sl.title || 'Slide')}</div>
       <div class="grow stack" style="min-width:0">
@@ -753,7 +976,7 @@ const stamp = () => new Date().toISOString().slice(0, 10);
 ACT.csvOrders = () => {
   if (!AD.orders.length) return toast('No orders to export', 'err');
   downloadCSV(`rubix-orders-${stamp()}.csv`, [['Reference', 'Date', 'Status', 'Customer', 'Phone', 'Location', 'Fulfilment', 'Payment', 'Items', 'Pieces', 'Subtotal', 'Discount', 'Total', 'RUBIX code', 'Account', 'Notes'],
-    ...AD.orders.map(o => [o.id, new Date(tsMs(o.createdAt)).toLocaleString('en-GB'), statusLabel('order', o.status), o.customer?.name, o.customer?.phone, o.customer?.location, o.fulfilment || '', o.payment === 'momo' ? 'Mobile Money' : 'Pay on delivery',
+    ...AD.orders.map(o => [o.id, new Date(tsMs(o.createdAt)).toLocaleString('en-GB'), statusLabel('order', o.status, o.fulfilment), o.customer?.name, o.customer?.phone, o.customer?.location, o.fulfilment || '', o.payment === 'momo' ? 'Mobile Money' : 'Pay on delivery',
       (o.items || []).map(l => `${l.name}${l.variant ? ' [' + l.variant + ']' : ''} x${l.qty} (${l.tier})`).join(' | '), o.shirtCount, num(o.subtotal).toFixed(2), num(o.discount).toFixed(2), num(o.total).toFixed(2), o.rubix ? 'Yes' : 'No', o.userId ? 'Registered' : 'Guest', o.notes || ''])]);
 };
 ACT.csvJobs = () => {

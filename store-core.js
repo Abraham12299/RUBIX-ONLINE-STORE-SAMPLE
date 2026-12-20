@@ -124,6 +124,8 @@ const ICONS = {
   home: '<path d="m3 10 9-7 9 7v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/>',
   phone: '<path d="M22 16.9v3a2 2 0 0 1-2.2 2 19.8 19.8 0 0 1-8.6-3.1 19.5 19.5 0 0 1-6-6A19.8 19.8 0 0 1 2.1 4.2 2 2 0 0 1 4.1 2h3a2 2 0 0 1 2 1.7c.1 1 .4 1.9.7 2.8a2 2 0 0 1-.5 2.1L8 9.9a16 16 0 0 0 6 6l1.3-1.3a2 2 0 0 1 2.1-.4c.9.3 1.8.6 2.8.7a2 2 0 0 1 1.7 2Z"/>',
   card: '<rect x="2" y="5" width="20" height="14" rx="2"/><path d="M2 10h20"/>',
+  star: '<path d="m12 3 2.7 5.6 6.1.9-4.4 4.3 1 6.1L12 17l-5.4 2.9 1-6.1L3.2 9.5l6.1-.9Z"/>',
+  insta: '<rect x="3" y="3" width="18" height="18" rx="5"/><circle cx="12" cy="12" r="4"/><circle cx="17.5" cy="6.5" r=".8"/>',
   pin: '<path d="M12 22s7-6.2 7-12a7 7 0 0 0-14 0c0 5.8 7 12 7 12Z"/><circle cx="12" cy="10" r="2.5"/>',
   spark: '<path d="M12 3v4M12 17v4M3 12h4M17 12h4M5.6 5.6l2.8 2.8M15.6 15.6l2.8 2.8M5.6 18.4l2.8-2.8M15.6 8.4l2.8-2.8"/>',
   layers: '<path d="m12 2 10 5-10 5L2 7Z"/><path d="m2 17 10 5 10-5M2 12l10 5 10-5"/>'
@@ -155,52 +157,61 @@ const COLOR_NAMES = { '#1C1C1C': 'Black', '#F2F0EA': 'Off-white', '#B9C4CC': 'Sk
 const sizesOf = p => (Array.isArray(p && p.sizes) && p.sizes.length ? p.sizes : SIZES_DEFAULT);
 const colourName = (p, hex) => (p && p.colorNames && p.colorNames[hex]) || COLOR_NAMES[String(hex || '').toUpperCase()] || hex || '';
 const lineKey = (id, color, size) => [id, color || '', size || ''].join('|');
+/* Print price list (Dec 2026). Units: PS = per sheet · GHC = each · SQFT = per square foot · P100 = per pack of 100.
+   No minimum order and no small-order fees: customers can order a single piece. */
 const PRINT_SEED = [
-  ['Art Paper A4', 'Paper', 1, 'GHC'], ['Art Paper A4 (F&B)', 'Paper', 1.8, 'PS'], ['Art Paper A3', 'Paper', 2, 'GHC'], ['Art Paper A3 (F&B)', 'Paper', 3.6, 'PS'],
-  ['Bond Paper A4', 'Paper', .8, 'PS'], ['Bond Paper A4 (F&B)', 'Paper', 1.6, 'PS'], ['Bond Paper A3', 'Paper', 1.6, 'PS'], ['Bond Paper A3 (F&B)', 'Paper', 3.2, 'PS'],
-  ['Sticker Paper A4', 'Sticker Paper', 2.5, 'PS'], ['Sticker Paper A3', 'Sticker Paper', 5, 'GHC'],
-  ['Bond', 'Letterhead', 500, 'GHC'], ['Zeta', 'Letterhead', 750, 'GHC'],
-  ['Art Card A4', 'Card', 2.3, 'PS'], ['Art Card A4 (F&B)', 'Card', 4.6, 'PS'], ['Matte Card A4', 'Card', 2.8, 'PS'], ['Matte Card A4 (F&B)', 'Card', 5.4, 'PS'],
-  ['Art Card A3', 'Card', 4.6, 'PS'], ['Art Card A3 (F&B)', 'Card', 9.2, 'PS'], ['Photo Card A4', 'Card', 3, 'GHC'], ['Photo Card A4 (F&B)', 'Card', 6, 'GHC'],
-  ['Photo Card A3', 'Card', 6, 'GHC'], ['Photo Card A3 (F&B)', 'Card', 12, 'GHC'],
-  ['DL', 'Envelope', 1.2, 'PS'], ['A6', 'Envelope', .7, 'PS'], ['A5', 'Envelope', 1.5, 'PS'], ['A4', 'Envelope', 2, 'GHC'],
-  ['4 Mounted', 'Funeral Receipt', 15, 'GHC'], ['3 Mounted', 'Funeral Receipt', 19, 'GHC'],
-  ['SAV (Square Feet)', 'Large Format', 2.1, 'PS'], ['Flexy (Square Feet)', 'Large Format', 2.3, 'PS'], ['One Way', 'Large Format', 6, 'GHC'], ['Reflective', 'Large Format', 6, 'GHC'],
-  ['Transparent', 'Large Format', 6, 'GHC'], ['Lamination', 'Large Format', 1.4, 'PS'],
-  ['A1', 'Regular Sizes', 11.2, 'PS'], ['A2', 'Regular Sizes', 5.6, 'PS'], ['A3', 'Regular Sizes', 2.8, 'PS'], ['A4', 'Regular Sizes', 1.4, 'PS'], ['A5', 'Regular Sizes', .7, 'PS'], ['A6', 'Regular Sizes', .35, 'PS'],
-  ['PP Label', 'Print & Cut', 7, 'PS'], ['Paper Sticker', 'Print & Cut', 6, 'GHC'], ['Transparent', 'Print & Cut', 6, 'GHC'],
-  ['Gloss A4', 'Lamination', .7, 'PS'], ['Gloss A4 (F&B)', 'Lamination', 1.4, 'PS'], ['Gloss A3', 'Lamination', 1.4, 'PS'], ['Gloss A3 (F&B)', 'Lamination', 2.8, 'PS'],
-  ['Matte A4', 'Lamination', .7, 'PS'], ['Matt A4 (F&B)', 'Lamination', 1.4, 'PS'], ['Matte A3', 'Lamination', 1.4, 'PS'], ['Matte A3 (F&B)', 'Lamination', 2.8, 'PS'],
-  ['Pouch A4', 'Lamination', 4, 'GHC'], ['Pouch A3', 'Lamination', 8, 'GHC'],
-  ['A4', 'DTF', 2.7, 'PS'], ['A3', 'DTF', 5.4, 'PS'], ['A2', 'DTF', 10.8, 'PS'], ['A4', 'UV DTF', 17, 'GHC'], ['A3', 'UV DTF', 34, 'GHC']
-].map(([name, category, price, unit], i) => ({ id: i + 1, name, category, price, unit, feeEnabled: false, feeMinQty: 12, feeAmount: 50, image: null }));
+  ['Art Paper A4', 'Paper', 3, 'PS'], ['Art Paper A4 (F&B)', 'Paper', 5, 'PS'], ['Art Paper A3', 'Paper', 5, 'PS'], ['Art Paper A3 (F&B)', 'Paper', 9, 'PS'],
+  ['Bond Paper A4', 'Paper', 2, 'PS'], ['Bond Paper A4 (F&B)', 'Paper', 3.5, 'PS'], ['Bond Paper A3', 'Paper', 4, 'PS'], ['Bond Paper A3 (F&B)', 'Paper', 7, 'PS'],
+  ['Sticker Paper A4', 'Sticker Paper', 5, 'PS'], ['Sticker Paper A3', 'Sticker Paper', 10, 'PS'],
+  ['Bond', 'Letterhead', 180, 'P100'], ['Zeta', 'Letterhead', 250, 'P100'],
+  ['Art Card A4', 'Card', 4, 'PS'], ['Art Card A4 (F&B)', 'Card', 7, 'PS'], ['Matte Card A4', 'Card', 5, 'PS'], ['Matte Card A4 (F&B)', 'Card', 9, 'PS'],
+  ['Art Card A3', 'Card', 8, 'PS'], ['Art Card A3 (F&B)', 'Card', 15, 'PS'], ['Photo Card A4', 'Card', 6, 'PS'], ['Photo Card A4 (F&B)', 'Card', 11, 'PS'],
+  ['Photo Card A3', 'Card', 12, 'PS'], ['Photo Card A3 (F&B)', 'Card', 22, 'PS'],
+  ['DL', 'Envelope', 3, 'GHC'], ['A6', 'Envelope', 2.5, 'GHC'], ['A5', 'Envelope', 4, 'GHC'], ['A4', 'Envelope', 5, 'GHC'],
+  ['4 Mounted', 'Funeral Receipt', 35, 'GHC'], ['3 Mounted', 'Funeral Receipt', 40, 'GHC'],
+  ['SAV (Square Feet)', 'Large Format', 3, 'SQFT'], ['Flexy (Square Feet)', 'Large Format', 3, 'SQFT'], ['One Way', 'Large Format', 8, 'SQFT'], ['Reflective', 'Large Format', 10, 'SQFT'],
+  ['Transparent', 'Large Format', 8, 'SQFT'], ['Lamination', 'Large Format', 2.5, 'SQFT'],
+  ['A1', 'Regular Sizes', 25, 'PS'], ['A2', 'Regular Sizes', 13, 'PS'], ['A3', 'Regular Sizes', 7, 'PS'], ['A4', 'Regular Sizes', 4, 'PS'], ['A5', 'Regular Sizes', 2.5, 'PS'], ['A6', 'Regular Sizes', 1.5, 'PS'],
+  ['PP Label', 'Print & Cut', 10, 'PS'], ['Paper Sticker', 'Print & Cut', 8, 'PS'], ['Transparent', 'Print & Cut', 9, 'PS'],
+  ['Gloss A4', 'Lamination', 2, 'PS'], ['Gloss A4 (F&B)', 'Lamination', 3.5, 'PS'], ['Gloss A3', 'Lamination', 4, 'PS'], ['Gloss A3 (F&B)', 'Lamination', 7, 'PS'],
+  ['Matte A4', 'Lamination', 2, 'PS'], ['Matte A4 (F&B)', 'Lamination', 3.5, 'PS'], ['Matte A3', 'Lamination', 4, 'PS'], ['Matte A3 (F&B)', 'Lamination', 7, 'PS'],
+  ['Pouch A4', 'Lamination', 6, 'GHC'], ['Pouch A3', 'Lamination', 12, 'GHC'],
+  ['A4', 'DTF', 7, 'PS'], ['A3', 'DTF', 12, 'PS'], ['A2', 'DTF', 20, 'PS'], ['A4', 'UV DTF', 25, 'PS'], ['A3', 'UV DTF', 45, 'PS']
+].map(([name, category, price, unit], i) => ({ id: i + 1, name, category, price, unit, image: null }));
+const PRICE_LIST_VERSION = '2026-12';
 const PRINT_CATEGORIES = ['Paper', 'Sticker Paper', 'Letterhead', 'Card', 'Envelope', 'Funeral Receipt', 'Large Format', 'Regular Sizes', 'Print & Cut', 'Lamination', 'DTF', 'UV DTF'];
-const unitLabel = u => u === 'PS' ? 'per sheet' : 'each';
+const UNITS = [['GHC', 'each'], ['PS', 'per sheet'], ['SQFT', 'per sq ft'], ['P100', 'per 100']];
+const unitLabel = u => (UNITS.find(x => x[0] === u) || UNITS[0])[1];
 
 /* ---------------- statuses ---------------- */
-const ORDER_FLOW = [['pending', 'Received'], ['sold', 'Confirmed'], ['dispatched', 'On the way'], ['delivered', 'Completed']];
+const ORDER_FLOW = [['pending', 'Received'], ['sold', 'Confirmed'], ['packing', 'Packing'], ['dispatched', 'On the way'], ['delivered', 'Completed']];
+const ORDER_OPEN = ['pending', 'sold', 'packing', 'dispatched'];   // still in progress
+const ORDER_STOCKED = ['sold', 'packing', 'dispatched', 'delivered']; // stock has been taken for these
 const PRINT_FLOW = [['new', 'Received'], ['quoted', 'Quoted'], ['production', 'Printing'], ['ready', 'Ready'], ['done', 'Completed']];
-const STATUS_STYLE = { pending: 'amber', new: 'amber', sold: 'blue', quoted: 'violet', production: 'blue', dispatched: 'violet', ready: 'violet', delivered: 'moss', done: 'moss', cancelled: 'red' };
-function statusLabel(kind, s) {
+const STATUS_STYLE = { pending: 'amber', new: 'amber', sold: 'blue', packing: 'blue', quoted: 'violet', production: 'blue', dispatched: 'violet', ready: 'violet', delivered: 'moss', done: 'moss', cancelled: 'red' };
+// pickup orders say "Ready for pickup" instead of "On the way"
+function statusLabel(kind, s, fulfilment) {
   if (s === 'cancelled') return 'Cancelled';
+  if (kind === 'order' && s === 'dispatched' && fulfilment === 'Pickup') return 'Ready for pickup';
   const f = (kind === 'order' ? ORDER_FLOW : PRINT_FLOW).find(x => x[0] === s);
   return f ? f[1] : (s || 'Received');
 }
-const statusPill = (kind, s) => `<span class="pill pill--${STATUS_STYLE[s] || 'amber'}"><span class="dot"></span>${statusLabel(kind, s)}</span>`;
-function timeline(kind, s) {
+const statusPill = (kind, s, fulfilment) => `<span class="pill pill--${STATUS_STYLE[s] || 'amber'}"><span class="dot"></span>${statusLabel(kind, s, fulfilment)}</span>`;
+function timeline(kind, s, fulfilment) {
   const flow = kind === 'order' ? ORDER_FLOW : PRINT_FLOW;
   if (s === 'cancelled') return `<div class="note" style="background:var(--red-bg);color:var(--red);margin:4px 0 12px">${ico('x')}<div><b>Cancelled.</b> Message us on WhatsApp if this is a mistake.</div></div>`;
   const idx = Math.max(0, flow.findIndex(x => x[0] === s));
-  return `<div class="tl">${flow.map((f, i) => `<div class="tl__s ${i <= idx ? 'on' : ''} ${i === idx ? 'cur' : ''}">${f[1]}</div>`).join('')}</div>`;
+  return `<div class="tl">${flow.map((f, i) => `<div class="tl__s ${i <= idx ? 'on' : ''} ${i === idx ? 'cur' : ''}">${statusLabel(kind, f[0], fulfilment)}</div>`).join('')}</div>`;
 }
 
 /* ---------------- state + event bus ---------------- */
-const cached = ls.get('rubix.catalog.v2', null);
+const cached = ls.get('rubix.catalog.v3', null);
 const S = {
   user: null, isAdmin: false, authReady: false,
   products: cached?.products || SHOP_SEED.map(p => ({ ...p })),
   printProducts: cached?.printProducts || PRINT_SEED.map(p => ({ ...p })),
   settings: Object.assign({ showStockInfo: true, autoDeleteFilesDays: 0 }, cached?.settings || {}),
+  brands: cached?.brands || [],             // brands we have printed for (branded shop)
   catalogLoaded: !!cached,
   bag: (b => ({ ...b, shop: (b.shop || []).map(l => ({ color: '', size: '', ...l, key: l.key || lineKey(l.id, l.color, l.size) })) }))(Object.assign({ shop: [], print: [], rubix: false }, ls.get('rubix.bag', {}))),
   recent: ls.get('rubix.recent', []),       // orders placed on this device (works for guests)
@@ -214,13 +225,21 @@ const emit = (evt, d) => (BUS[evt] || []).forEach(fn => { try { fn(d); } catch (
 const saveBag = () => { ls.set('rubix.bag', S.bag); emit('bag'); };
 const getProduct = id => S.products.find(p => p.id === id);
 const getPrint = id => S.printProducts.find(p => p.id === id);
+/* branded shop: brand items live in S.products with a brandId, so stock, bag and checkout work the same */
+const isBlank = p => !!p && !p.brandId;
+const blanks = () => S.products.filter(isBlank);
+const getBrand = id => S.brands.find(b => b.id === id);
+const brandItems = (id, all) => S.products.filter(p => p.brandId === id && (all || p.active !== false));
+const liveBrands = () => S.brands.filter(b => b.active !== false).sort((a, b) => num(a.order) - num(b.order) || String(a.name).localeCompare(b.name));
+const photosOf = p => { const a = (Array.isArray(p && p.images) ? p.images : []).filter(Boolean); return a.length ? a : (p && p.image ? [p.image] : []); };
 
 /* ---------------- catalog sync ---------------- */
 function normaliseCatalog(data) {
   if (Array.isArray(data.products)) S.products = data.products.map(p => ({ swatches: [], image: '', ...p, stock: num(p.stock), initial: num(p.initial) }));
-  if (Array.isArray(data.printProducts)) S.printProducts = data.printProducts.map(p => ({ feeEnabled: false, feeMinQty: 12, feeAmount: 50, image: null, unit: 'GHC', ...p, price: num(p.price) }));
+  if (Array.isArray(data.printProducts)) S.printProducts = data.printProducts.map(p => ({ image: null, unit: 'GHC', ...p, price: num(p.price), feeEnabled: false }));
   if (data.settings) S.settings = Object.assign({ showStockInfo: true, autoDeleteFilesDays: 0 }, data.settings);
-  ls.set('rubix.catalog.v2', { products: S.products, printProducts: S.printProducts, settings: S.settings });
+  S.brands = Array.isArray(data.brands) ? data.brands.map(b => ({ active: true, ...b })) : [];
+  ls.set('rubix.catalog.v3', { products: S.products, printProducts: S.printProducts, settings: S.settings, brands: S.brands });
   // drop bag lines for removed products
   const before = S.bag.shop.length + S.bag.print.length;
   S.bag.shop = S.bag.shop.filter(l => getProduct(l.id));
