@@ -745,19 +745,22 @@ function vPrices() {
   const val = (p, f) => AD.pcEdits[p.id]?.[f] ?? p[f];
   const pending = priceListChanges().length;
   return `${head('Print services', 'Price list', `${dirty ? `<button class="btn btn--gold btn--sm" data-act="pcSaveAll">${ico('check', 'i--sm')} Save ${pluralize(dirty, 'change')}</button>` : ''}<button class="btn btn--dark btn--sm" data-act="pcAdd">${ico('plus', 'i--sm')} Add item</button>`)}
-    ${pending ? `<div class="note note--gold" style="margin-bottom:14px;align-items:center;flex-wrap:wrap">${ico('tag')}<div class="grow" style="min-width:200px"><b>New price list (Dec 2026) is ready</b> · ${pluralize(pending, 'item')} to update. No minimum order and no small-order fees.</div><button class="btn btn--dark btn--sm" data-act="pcApplyNew">Review &amp; apply</button></div>` : ''}
+    ${pending ? `<div class="note note--gold" style="margin-bottom:14px;align-items:center;flex-wrap:wrap">${ico('tag')}<div class="grow" style="min-width:200px"><b>New price list (Dec 2026) is ready</b> · ${pluralize(pending, 'item')} to update. Your minimums and setup fees are kept.</div><button class="btn btn--dark btn--sm" data-act="pcApplyNew">Review &amp; apply</button></div>` : ''}
     <div class="toolbar">${searchBox('prices', 'Search items')}<select class="select" style="width:auto;min-height:44px" data-onchange="pcCat"><option value="all">All categories (${S.printProducts.length})</option>${cats.map(c => `<option ${cat === c ? 'selected' : ''} value="${esc(c)}">${esc(c)} (${S.printProducts.filter(p => p.category === c).length})</option>`).join('')}</select></div>
-    <p class="hint" style="margin:-4px 0 12px">Edit any cell, then press Save. Changes show on the public price list instantly. Customers can order any quantity from 1 — there are no minimums or small-order fees.</p>
+    <p class="hint" style="margin:-4px 0 12px">Edit any cell, then press Save. Changes show on the public price list instantly. The setup fee applies when a customer orders fewer than the minimum quantity. Switch it on per item.</p>
     <div class="tscroll"><table class="ftable">
-      <thead><tr><th>Img</th><th>Name</th><th>Category</th><th>Price GH₵</th><th>Unit</th><th></th></tr></thead>
+      <thead><tr><th>Img</th><th>Name</th><th>Category</th><th>Price GH₵</th><th>Unit</th><th>Fee</th><th>Min qty</th><th>Fee GH₵</th><th></th></tr></thead>
       <tbody>${list.map(p => `<tr class="pc-row ${AD.pcEdits[p.id] ? 'dirty' : ''}">
         <td><label class="thumb" title="Upload image">${p.image ? imgTag(p.image) : ico('upload', 'i--sm')}<input type="file" accept="image/*" hidden data-onchange="pcImg" data-id="${p.id}"></label></td>
         <td><input class="input input--sm" style="min-width:150px" value="${esc(val(p, 'name'))}" data-onchange="pcEdit" id="pc-${p.id}-name" data-oninput="pcEdit" data-id="${p.id}" data-f="name"></td>
         <td><input class="input input--sm" style="min-width:120px" list="pc-cats" value="${esc(val(p, 'category'))}" id="pc-${p.id}-category" data-oninput="pcEdit" data-id="${p.id}" data-f="category"></td>
         <td><input class="input input--sm" style="width:90px" type="number" step="0.01" min="0" value="${val(p, 'price')}" id="pc-${p.id}-price" data-oninput="pcEdit" data-id="${p.id}" data-f="price"></td>
         <td><select class="select input--sm" style="width:120px;min-height:36px" data-onchange="pcEdit" data-id="${p.id}" data-f="unit">${UNITS.map(([v, l]) => `<option value="${v}" ${val(p, 'unit') === v ? 'selected' : ''}>${l}</option>`).join('')}</select></td>
+        <td><label class="switch" style="transform:scale(.85)"><input type="checkbox" ${val(p, 'feeEnabled') ? 'checked' : ''} data-onchange="pcEdit" data-id="${p.id}" data-f="feeEnabled"><i></i></label></td>
+        <td><input class="input input--sm" style="width:72px" type="number" min="1" value="${val(p, 'feeMinQty')}" id="pc-${p.id}-feeMinQty" data-oninput="pcEdit" data-id="${p.id}" data-f="feeMinQty"></td>
+        <td><input class="input input--sm" style="width:80px" type="number" min="0" step="0.5" value="${val(p, 'feeAmount')}" id="pc-${p.id}-feeAmount" data-oninput="pcEdit" data-id="${p.id}" data-f="feeAmount"></td>
         <td style="white-space:nowrap">${AD.pcEdits[p.id] ? `<button class="btn btn--dark btn--xs" data-act="pcSave" data-id="${p.id}">Save</button> ` : ''}<button class="btn btn--ghost btn--xs" data-act="pcDel" data-id="${p.id}" aria-label="Delete">${ico('trash', 'i--sm')}</button></td>
-      </tr>`).join('') || `<tr><td colspan="6" class="muted" style="text-align:center;padding:30px">No items match.</td></tr>`}</tbody></table></div>
+      </tr>`).join('') || `<tr><td colspan="9" class="muted" style="text-align:center;padding:30px">No items match.</td></tr>`}</tbody></table></div>
     <datalist id="pc-cats">${cats.map(c => `<option value="${esc(c)}">`).join('')}</datalist>`;
 }
 ACT.pcCat = el => { AD.pcCat = el.value; rerender(); };
@@ -769,7 +772,7 @@ function priceListChanges() {
   return PRINT_SEED.map(n => {
     const o = live.get(pkey(n));
     if (!o) return { add: true, n };
-    if (num(o.price) !== n.price || (o.unit || 'GHC') !== n.unit || o.feeEnabled) return { o, n };
+    if (num(o.price) !== n.price || (o.unit || 'GHC') !== n.unit) return { o, n };
     return null;
   }).filter(Boolean);
 }
@@ -777,7 +780,7 @@ ACT.pcApplyNew = () => {
   const ch = priceListChanges();
   if (!ch.length) return toast('The price list is already up to date');
   modal({
-    title: 'Apply new price list', body: `<p class="muted" style="font-size:13.5px;margin-bottom:10px">${pluralize(ch.length, 'item')} change. Photos are kept, and small-order fees are switched off on every item.</p>
+    title: 'Apply new price list', body: `<p class="muted" style="font-size:13.5px;margin-bottom:10px">${pluralize(ch.length, 'item')} change. Photos, minimum quantities and setup fees are kept as they are.</p>
       <div class="tscroll" style="max-height:55vh"><table class="ftable"><thead><tr><th>Item</th><th>Old</th><th>New</th></tr></thead><tbody>${ch.map(c => `<tr><td>${esc(c.n.category)} — ${esc(c.n.name)}</td><td>${c.add ? '<span class="pill pill--blue">New item</span>' : `${money(c.o.price)} <small class="muted">${unitLabel(c.o.unit)}</small>`}</td><td><b>${money(c.n.price)}</b> <small class="muted">${unitLabel(c.n.unit)}</small></td></tr>`).join('')}</tbody></table></div>`,
     buttons: [{ label: 'Cancel' }, { label: 'Apply prices', cls: 'btn--dark', onClick: async () => {
       Busy.show('Updating prices…');
@@ -787,10 +790,9 @@ ACT.pcApplyNew = () => {
           let nextId = Math.max(0, ...d.printProducts.map(p => num(p.id))) + 1;
           PRINT_SEED.forEach(n => {
             const o = live.get(pkey(n));
-            if (o) Object.assign(o, { price: n.price, unit: n.unit, feeEnabled: false });
-            else d.printProducts.push({ id: nextId++, name: n.name, category: n.category, price: n.price, unit: n.unit, feeEnabled: false, image: null });
+            if (o) Object.assign(o, { price: n.price, unit: n.unit });
+            else d.printProducts.push({ id: nextId++, name: n.name, category: n.category, price: n.price, unit: n.unit, feeEnabled: false, feeMinQty: 12, feeAmount: 50, image: null });
           });
-          d.printProducts.forEach(p => { p.feeEnabled = false; });
           d.settings.priceListVersion = PRICE_LIST_VERSION;
         });
       } catch (e) { Busy.hide(); toast(e.code === 'permission-denied' ? 'Permission denied' : e.message, 'err'); return false; }
@@ -854,7 +856,7 @@ ACT.pcAdd = () => {
       const name = $('#pa-name', root).value.trim(), category = $('#pa-cat', root).value.trim(), price = num($('#pa-price', root).value);
       if (!name || !category) { toast('Enter a name and category', 'err'); return false; }
       if (price < 0) { toast('Price must be 0 or more', 'err'); return false; }
-      try { await mutateCatalog(d => { const id = Math.max(0, ...d.printProducts.map(p => num(p.id))) + 1; d.printProducts.push({ id, name, category, price, unit: $('#pa-unit', root).value, feeEnabled: false, image: null }); }); }
+      try { await mutateCatalog(d => { const id = Math.max(0, ...d.printProducts.map(p => num(p.id))) + 1; d.printProducts.push({ id, name, category, price, unit: $('#pa-unit', root).value, feeEnabled: false, feeMinQty: 12, feeAmount: 50, image: null }); }); }
       catch (e) { toast(e.code === 'permission-denied' ? 'Permission denied' : e.message, 'err'); return false; }
       toast(`Added “${name}”`);
     } }]

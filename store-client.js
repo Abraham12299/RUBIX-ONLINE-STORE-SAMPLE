@@ -81,8 +81,8 @@ function shopLines() {
 function printLines() {
   return S.bag.print.map(l => {
     const p = getPrint(l.id); if (!p) return null;
-    // no minimum order and no small-order fee: one piece is charged at the listed price
-    return { p, qty: l.qty, unit: num(p.price), fee: 0, total: num(p.price) * l.qty };
+    const fee = p.feeEnabled && l.qty < num(p.feeMinQty) ? num(p.feeAmount) : 0;
+    return { p, qty: l.qty, unit: num(p.price), fee, total: num(p.price) * l.qty };
   }).filter(Boolean);
 }
 /* problems that block checkout (stock and minimum order) */
@@ -611,7 +611,8 @@ function printCard(p) {
       <div class="prcard__cat">${esc(p.category)}</div>
       <h3>${esc(p.name)}</h3>
       <div class="prcard__price">${money(p.price)} <small>${unitLabel(p.unit)}</small></div>
-      ${p.unit === 'P100' ? `<div class="fee">Price is for a pack of 100 · quantity = number of packs</div>` : p.unit === 'SQFT' ? `<div class="fee">Quantity = square feet (e.g. 2 ft × 3 ft = 6)</div>` : ''}
+      ${p.feeEnabled ? `<div class="fee">Under ${p.feeMinQty} ${p.unit === 'SQFT' ? 'sq ft' : p.unit === 'P100' ? 'packs' : 'pcs'}: +${money(p.feeAmount)} setup fee</div>` : ''}
+      ${p.unit === 'P100' ? `<div class="hint" style="margin-top:6px">Price is for a pack of 100 · quantity = number of packs</div>` : p.unit === 'SQFT' ? `<div class="hint" style="margin-top:6px">Quantity = square feet (e.g. 2 ft × 3 ft = 6)</div>` : ''}
       <div class="prcard__buy">
         <div class="stepper stepper--sm"><button type="button" data-act="prStep" data-id="${p.id}" data-d="-1" aria-label="Less">−</button><input id="pq-${p.id}" type="number" inputmode="numeric" min="1" value="${qty}" data-bind="pq.${p.id}" aria-label="Quantity"><button type="button" data-act="prStep" data-id="${p.id}" data-d="1" aria-label="More">+</button></div>
         <button class="btn btn--sm ${inBag ? 'btn--gold' : 'btn--dark'}" data-act="addPrint" data-id="${p.id}">${inBag ? `${ico('check', 'i--sm')} ${inBag.qty} in bag · add` : 'Add'}</button>
@@ -661,7 +662,7 @@ ACT.printPriceList = () => {
   const cats = [...new Set(S.printProducts.map(p => p.category))];
   openReceipt({
     ref: 'PRICE LIST', name: '—', phone: CFG.PHONE_DISPLAY, fulfilment: 'Pickup or delivery', createdAt: Date.now(),
-    lines: cats.flatMap(c => S.printProducts.filter(p => p.category === c).map(p => ({ name: `${c} — ${p.name} (${unitLabel(p.unit)})`, qty: 1, total: p.price, note: ''}))),
+    lines: cats.flatMap(c => S.printProducts.filter(p => p.category === c).map(p => ({ name: `${c} — ${p.name} (${unitLabel(p.unit)})`, qty: 1, total: p.price, note: p.feeEnabled ? `Under ${p.feeMinQty}: +${money(p.feeAmount)} setup fee` : '' }))),
     total: 0, payment: 'Prices in Ghana Cedis. Order at ' + location.href.split('#')[0] + '#/print'
   });
 };
@@ -699,6 +700,7 @@ function bagLinesHTML(t) {
       <div class="grow">
         <div class="row" style="align-items:flex-start"><b class="grow">${esc(l.p.category)} · ${esc(l.p.name)}</b><button class="line__x" data-act="rmPrint" data-id="${l.p.id}" aria-label="Remove">${ico('x', 'i--sm')}</button></div>
         <div class="line__meta">${money(l.unit)} ${unitLabel(l.p.unit)}</div>
+        ${l.fee ? `<div class="line__tip">+${money(l.fee)} setup fee under ${l.p.feeMinQty} · order ${l.p.feeMinQty} or more to skip it</div>` : ''}
         <div class="line__row"><div class="stepper stepper--sm"><button data-act="bagPrintStep" data-id="${l.p.id}" data-d="-1">−</button><input id="bp-${l.p.id}" type="number" inputmode="numeric" value="${l.qty}" data-onchange="bagPrintQty" data-id="${l.p.id}" aria-label="Quantity"><button data-act="bagPrintStep" data-id="${l.p.id}" data-d="1">+</button></div><b>${money(l.total + l.fee)}</b></div>
       </div></div>`).join('');
   const probs = t.problems.length ? `<div class="note" style="background:var(--red-bg);color:var(--red);margin-top:10px">${ico('alert')}<div>${t.problems.map(x => esc(x.msg)).join('<br>')}</div></div>` : '';
@@ -710,6 +712,7 @@ function totalsHTML(t) {
     ${t.sl.length ? `<div><span class="muted">Blanks · ${pluralize(t.shirts, 'piece')}</span><b>${money(t.shopSub)}</b></div>` : ''}
     ${t.discount ? `<div class="ok"><span>${CFG.RUBIX_CODE} discount</span><b>−${money(t.discount)}</b></div>` : ''}
     ${t.pl.length ? `<div><span class="muted">Print services</span><b>${money(t.printSub)}</b></div>` : ''}
+    ${t.fees ? `<div class="low"><span>Small-quantity fees</span><b>${money(t.fees)}</b></div>` : ''}
     <div class="grand"><span>Total</span><span>${money(t.total)}</span></div></div>`;
 }
 function renderDrawer() {

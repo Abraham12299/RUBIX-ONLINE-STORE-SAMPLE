@@ -158,7 +158,7 @@ const sizesOf = p => (Array.isArray(p && p.sizes) && p.sizes.length ? p.sizes : 
 const colourName = (p, hex) => (p && p.colorNames && p.colorNames[hex]) || COLOR_NAMES[String(hex || '').toUpperCase()] || hex || '';
 const lineKey = (id, color, size) => [id, color || '', size || ''].join('|');
 /* Print price list (Dec 2026). Units: PS = per sheet · GHC = each · SQFT = per square foot · P100 = per pack of 100.
-   No minimum order and no small-order fees: customers can order a single piece. */
+   Each item can have a minimum quantity and a setup fee for smaller orders (Admin → Price list). */
 const PRINT_SEED = [
   ['Art Paper A4', 'Paper', 3, 'PS'], ['Art Paper A4 (F&B)', 'Paper', 5, 'PS'], ['Art Paper A3', 'Paper', 5, 'PS'], ['Art Paper A3 (F&B)', 'Paper', 9, 'PS'],
   ['Bond Paper A4', 'Paper', 2, 'PS'], ['Bond Paper A4 (F&B)', 'Paper', 3.5, 'PS'], ['Bond Paper A3', 'Paper', 4, 'PS'], ['Bond Paper A3 (F&B)', 'Paper', 7, 'PS'],
@@ -177,7 +177,7 @@ const PRINT_SEED = [
   ['Matte A4', 'Lamination', 2, 'PS'], ['Matte A4 (F&B)', 'Lamination', 3.5, 'PS'], ['Matte A3', 'Lamination', 4, 'PS'], ['Matte A3 (F&B)', 'Lamination', 7, 'PS'],
   ['Pouch A4', 'Lamination', 6, 'GHC'], ['Pouch A3', 'Lamination', 12, 'GHC'],
   ['A4', 'DTF', 7, 'PS'], ['A3', 'DTF', 12, 'PS'], ['A2', 'DTF', 20, 'PS'], ['A4', 'UV DTF', 25, 'PS'], ['A3', 'UV DTF', 45, 'PS']
-].map(([name, category, price, unit], i) => ({ id: i + 1, name, category, price, unit, image: null }));
+].map(([name, category, price, unit], i) => ({ id: i + 1, name, category, price, unit, feeEnabled: false, feeMinQty: 12, feeAmount: 50, image: null }));
 const PRICE_LIST_VERSION = '2026-12';
 const PRINT_CATEGORIES = ['Paper', 'Sticker Paper', 'Letterhead', 'Card', 'Envelope', 'Funeral Receipt', 'Large Format', 'Regular Sizes', 'Print & Cut', 'Lamination', 'DTF', 'UV DTF'];
 const UNITS = [['GHC', 'each'], ['PS', 'per sheet'], ['SQFT', 'per sq ft'], ['P100', 'per 100']];
@@ -236,7 +236,7 @@ const photosOf = p => { const a = (Array.isArray(p && p.images) ? p.images : [])
 /* ---------------- catalog sync ---------------- */
 function normaliseCatalog(data) {
   if (Array.isArray(data.products)) S.products = data.products.map(p => ({ swatches: [], image: '', ...p, stock: num(p.stock), initial: num(p.initial) }));
-  if (Array.isArray(data.printProducts)) S.printProducts = data.printProducts.map(p => ({ image: null, unit: 'GHC', ...p, price: num(p.price), feeEnabled: false }));
+  if (Array.isArray(data.printProducts)) S.printProducts = data.printProducts.map(p => ({ feeEnabled: false, feeMinQty: 12, feeAmount: 50, image: null, unit: 'GHC', ...p, price: num(p.price) }));
   if (data.settings) S.settings = Object.assign({ showStockInfo: true, autoDeleteFilesDays: 0 }, data.settings);
   S.brands = Array.isArray(data.brands) ? data.brands.map(b => ({ active: true, ...b })) : [];
   ls.set('rubix.catalog.v3', { products: S.products, printProducts: S.printProducts, settings: S.settings, brands: S.brands });
