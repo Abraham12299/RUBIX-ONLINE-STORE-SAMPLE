@@ -179,6 +179,12 @@ const PRINT_SEED = [
   ['A4', 'DTF', 7, 'PS'], ['A3', 'DTF', 12, 'PS'], ['A2', 'DTF', 20, 'PS'], ['A4', 'UV DTF', 25, 'PS'], ['A3', 'UV DTF', 45, 'PS']
 ].map(([name, category, price, unit], i) => ({ id: i + 1, name, category, price, unit, feeEnabled: false, feeMinQty: 12, feeAmount: 50, image: null }));
 const PRICE_LIST_VERSION = '2026-12';
+/* Ready-made photo for each print category, shown when an item has no photo of its own.
+   An item's own photo (Admin → Price list) always wins. */
+const PRINT_PHOTOS = { 'Paper': 'paper', 'Sticker Paper': 'sticker-paper', 'Letterhead': 'letterhead', 'Card': 'card', 'Envelope': 'envelope',
+  'Funeral Receipt': 'funeral-receipt', 'Large Format': 'large-format', 'Regular Sizes': 'regular-sizes', 'Print & Cut': 'print-and-cut',
+  'Lamination': 'lamination', 'DTF': 'dtf', 'UV DTF': 'uv-dtf' };
+const printImg = p => (p && p.image) || (p && PRINT_PHOTOS[p.category] ? 'print-photos/' + PRINT_PHOTOS[p.category] + '.jpg' : '');
 const PRINT_CATEGORIES = ['Paper', 'Sticker Paper', 'Letterhead', 'Card', 'Envelope', 'Funeral Receipt', 'Large Format', 'Regular Sizes', 'Print & Cut', 'Lamination', 'DTF', 'UV DTF'];
 const UNITS = [['GHC', 'each'], ['PS', 'per sheet'], ['SQFT', 'per sq ft'], ['P100', 'per 100']];
 const unitLabel = u => (UNITS.find(x => x[0] === u) || UNITS[0])[1];

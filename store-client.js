@@ -606,7 +606,7 @@ function printCard(p) {
   const inBag = S.bag.print.find(l => l.id === p.id);
   const qty = num(getPath(FORM, 'pq.' + p.id, 1)) || 1;
   return `<div class="prcard ${inBag ? 'in' : ''}">
-    <div class="prcard__img ${p.image ? '' : 'prcard__img--ph'}">${p.image ? imgTag(p.image, p.name) : `<span class="prcard__ph">${ico(p.category === 'DTF' || p.category === 'UV DTF' ? 'layers' : p.category === 'Large Format' ? 'image' : 'printer', 'i--lg')}</span>`}</div>
+    <div class="prcard__img ${printImg(p) ? '' : 'prcard__img--ph'}">${printImg(p) ? imgTag(printImg(p), p.name) : `<span class="prcard__ph">${ico(p.category === 'DTF' || p.category === 'UV DTF' ? 'layers' : p.category === 'Large Format' ? 'image' : 'printer', 'i--lg')}</span>`}</div>
     <div class="prcard__body">
       <div class="prcard__cat">${esc(p.category)}</div>
       <h3>${esc(p.name)}</h3>
@@ -696,7 +696,7 @@ function bagLinesHTML(t) {
       </div></div>`;
   }).join('');
   const print = t.pl.map(l => `<div class="line">
-      <div class="line__img">${l.p.image ? imgTag(l.p.image, l.p.name) : ico('printer', 'i--lg')}</div>
+      <div class="line__img">${printImg(l.p) ? imgTag(printImg(l.p), l.p.name) : ico('printer', 'i--lg')}</div>
       <div class="grow">
         <div class="row" style="align-items:flex-start"><b class="grow">${esc(l.p.category)} · ${esc(l.p.name)}</b><button class="line__x" data-act="rmPrint" data-id="${l.p.id}" aria-label="Remove">${ico('x', 'i--sm')}</button></div>
         <div class="line__meta">${money(l.unit)} ${unitLabel(l.p.unit)}</div>
